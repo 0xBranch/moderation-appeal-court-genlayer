@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moderation Appeal Court — GenLayer Studio Next</title>
+<style>
+:root{--bg:#ffffff;--card:#fffdf8;--border:#e6dcc6;--ink:#22201b;--muted:#6b6257;
+--green:#0c7a5c;--chip:#f2ecdd;--dash:#f6efe0}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+background:var(--bg);color:var(--ink)}
+.wrap{max-width:920px;margin:0 auto;padding:24px 16px 64px}
+header{display:flex;gap:16px;align-items:center;margin:12px 0 8px}
+header img{width:64px;height:64px;border-radius:14px}
+h1{margin:0;font-size:30px}.sub{color:var(--muted);margin:4px 0 0}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;
+padding:18px;margin:16px 0}
+.dash{background:var(--dash);border-top:3px solid var(--green)}
+label{display:block;font-weight:600;margin:12px 0 4px;font-size:14px}
+input,textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:8px;
+font:inherit;background:#fff}
+button{background:var(--green);color:#fff;border:0;border-radius:999px;
+padding:11px 22px;font:inherit;font-weight:600;cursor:pointer;margin-top:14px}
+button.secondary{background:var(--chip);color:var(--green)}
+button:disabled{opacity:.55;cursor:wait}
+.chip{display:inline-block;background:var(--chip);color:var(--green);border-radius:999px;
+padding:2px 12px;font-size:13px;font-weight:700}
+.bad{color:#a33}.warn{color:#9a6b00}.ok{color:var(--green)}
+.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all}
+.muted{color:var(--muted);font-size:14px}
+#status{white-space:pre-wrap}
+.record{border-top:1px solid var(--border);padding:12px 0}
+a{color:var(--green)}
+.stats{display:flex;gap:24px;flex-wrap:wrap}.stats b{font-size:22px;display:block}
+</style></head>
+<body><div class="wrap">
+<header><div>
+<h1>Moderation Appeal Court</h1><p class="sub">Community moderation appeals ruled against frozen rules by validator consensus, with on-chain precedent.</p></div></header>
+<div class="card dash"><div class="stats" id="stats">Loading on-chain stats…</div>
+<p class="muted">Contract <span class="mono" id="addr"></span> on GenLayer Studio Next
+(chain 61997) · <a id="explorer" href="#">explorer</a>
+· Reads are free; writes need a wallet with test GEN (Studio faucet).</p>
+<button class="secondary" id="connect">Connect wallet</button>
+<span class="muted" id="account"></span></div>
+
+<div class="card"><h2>Register a community (rules freeze on-chain)</h2>
+<label>Community name</label><input id="cname" placeholder="Builders Community">
+<label>Rules — one rule per line</label><textarea id="crules" rows="4"></textarea>
+<button id="register">Register community</button></div>
+
+<div class="card"><h2>File a moderation appeal</h2>
+<p class="muted">Validators fetch the post live and rule against the frozen rules:
+UPHOLD, OVERTURN, or UNCLEAR, citing the rule that decides it. One challenge
+with new evidence, then finalize — finalized rulings become searchable precedent.</p>
+<label>Community ID</label><input id="acid" inputmode="numeric" value="1">
+<label>Post URL (https)</label><input id="aurl" placeholder="https://…">
+<label>Moderator's stated reason</label><input id="areason">
+<label>Your statement</label><textarea id="astatement" rows="3"></textarea>
+<button id="appeal">File appeal on-chain</button></div>
+
+<div class="card"><h2>Challenge / finalize</h2>
+<label>Appeal ID</label><input id="faid" inputmode="numeric" value="1">
+<label>Challenge evidence URL (https, for challenge only)</label>
+<input id="furl" placeholder="https://…">
+<button id="challenge">Challenge ruling</button>
+<button class="secondary" id="finalize">Finalize appeal</button></div>
+
+<div class="card"><h2>Transaction status</h2><p id="status" class="muted">Idle.
+Lifecycle: wallet confirm → PENDING → PROPOSING/COMMITTING → ACCEPTED → FINALIZED.</p></div>
+<div class="card"><h2>On-chain history</h2><div id="history">Loading…</div>
+<button class="secondary" id="refresh">Refresh</button></div>
+</div>
+<script>
+const CONTRACT = "0xf7e41BC7E4D41bF7Ac4E35e3f72adb90eB289fEB";
+// Minimal GenLayer Studio Next client: hand-written RPC + wallet signing.
+// No SDK, no build step. Reads use gen_call; writes go through the
+// ConsensusMain addTransaction entrypoint signed by the user's wallet.
+const GL = (() => {
+  const RPC = "https://studio-dev.genlayer.com/api";
+  const CHAIN_ID = 61997;
+  const CONSENSUS = "0xb7278A61aa25c888815aFC32Ad3cC52fF24fE575";
+  const ADD_TX_SELECTOR = "35a251fb"; // addTransaction((...params tuple...))
+  const EXPLORER = "https://explorer-studio-dev.genlayer.com";
+
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const hex = (bytes) => [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+  const unhex = (h) => { h = h.replace(/^0x/, ""); const a = new Uint8Array(h.length / 2);
+    for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16); return a; };
+  const concat = (...arrs) => { const n = arrs.reduce((s, a) => s + a.length, 0);
+    const out = new Uint8Array(n); let o = 0; for (const a of arrs) { out.set(a, o); o += a.length; } return out; };
+
+  function uleb(n) { const out = []; n = BigInt(n);
+    do { let b = Number(n & 0x7fn); n >>= 7n; if (n) b |= 0x80; out.push(b); } while (n);
+    return new Uint8Array(out); }
+  function head(num, type) { return uleb((BigInt(num) << 3n) | BigInt(type)); }
+
+  function encodeCalldata(v) {
+    if (v === null || v === undefined) return new Uint8Array([0]);
+    if (v === false) return new Uint8Array([8]);
+    if (v === true) return new Uint8Array([16]);
+    if (typeof v === "number" || typeof v === "bigint") {
+      v = BigInt(v);
+      return v >= 0n ? head(v, 1) : head(-v - 1n, 2);
+    }
+    if (typeof v === "string") { const raw = enc.encode(v); return concat(head(raw.length, 4), raw); }
+    if (Array.isArray(v)) return concat(head(v.length, 5), ...v.map(encodeCalldata));
+    if (typeof v === "object") {
+      const items = Object.entries(v).sort((a, b) => a[0] < b[0] ? -1 : 1);
+      const parts = [head(items.length, 6)];
+      for (const [k, val] of items) { const raw = enc.encode(k);
+        parts.push(uleb(raw.length), raw, encodeCalldata(val)); }
+      return concat(...parts);
+    }
+    throw new Error("unsupported calldata value");
+  }
+  const methodCalldata = (method, args) => encodeCalldata({ "": method, args });
+
+  function decodeCalldata(raw) {
+    let pos = 0;
+    const readUleb = () => { let r = 0n, s = 0n;
+      while (true) { const b = raw[pos++]; r |= BigInt(b & 0x7f) << s;
+        if (!(b & 0x80)) return r; s += 7n; } };
+    const at = () => { const h = readUleb(), type = Number(h & 7n), num = h >> 3n;
+      if (type === 0) return [null, false, true][Number(num)] ?? Number(num);
+      if (type === 1) return Number(num);
+      if (type === 2) return -Number(num) - 1;
+      if (type === 3) { const v = raw.slice(pos, pos + Number(num)); pos += Number(num); return v; }
+      if (type === 4) { const v = dec.decode(raw.slice(pos, pos + Number(num))); pos += Number(num); return v; }
+      if (type === 5) { const out = []; for (let i = 0n; i < num; i++) out.push(at()); return out; }
+      if (type === 6) { const out = {}; for (let i = 0n; i < num; i++) {
+        const klen = Number(readUleb()); const k = dec.decode(raw.slice(pos, pos + klen));
+        pos += klen; out[k] = at(); } return out; }
+      throw new Error("unknown calldata type " + type); };
+    return at();
+  }
+
+  function rlp(item) {
+    if (Array.isArray(item)) { const payload = concat(...item.map(rlp));
+      return concat(rlpPrefix(payload.length, 0xc0), payload); }
+    const raw = item instanceof Uint8Array ? item : new Uint8Array(item);
+    if (raw.length === 1 && raw[0] < 0x80) return raw;
+    return concat(rlpPrefix(raw.length, 0x80), raw);
+  }
+  function rlpPrefix(len, offset) {
+    if (len < 56) return new Uint8Array([offset + len]);
+    const bytes = []; let n = len; while (n) { bytes.unshift(n & 0xff); n >>= 8; }
+    return new Uint8Array([offset + 55 + bytes.length, ...bytes]);
+  }
+
+  const word = (n) => { const out = new Uint8Array(32); let v = BigInt(n);
+    for (let i = 31; i >= 0 && v > 0n; i--) { out[i] = Number(v & 0xffn); v >>= 8n; } return out; };
+  const addrWord = (a) => concat(new Uint8Array(12), unhex(a));
+  const bytesTail = (raw) => concat(word(raw.length), raw,
+    new Uint8Array((32 - raw.length % 32) % 32));
+
+  async function rpc(method, params) {
+    const res = await fetch(RPC, { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    const out = await res.json();
+    if (out.error) throw new Error(method + ": " + JSON.stringify(out.error));
+    return out.result;
+  }
+
+  async function read(contract, method, args = []) {
+    const data = "0x" + hex(methodCalldata(method, args));
+    const result = await rpc("gen_call",
+      [{ from: contract, to: contract, data, type: "read" }]);
+    const rawHex = typeof result === "object" && result !== null ? result.data : result;
+    if (typeof rawHex === "string" && rawHex.replace(/^0x/, ""))
+      return decodeCalldata(unhex(rawHex));
+    return result;
+  }
+
+  async function connectWallet(onStatus) {
+    if (!window.ethereum) throw new Error("No EVM wallet found. Install MetaMask or similar.");
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    try {
+      await window.ethereum.request({ method: "wallet_switchEthereumChain",
+        params: [{ chainId: "0x" + CHAIN_ID.toString(16) }] });
+    } catch (e) {
+      if (e.code === 4902) {
+        await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
+          chainId: "0x" + CHAIN_ID.toString(16), chainName: "GenLayer Studio Next",
+          nativeCurrency: { name: "GEN", symbol: "GEN", decimals: 18 },
+          rpcUrls: [RPC], blockExplorerUrls: [EXPLORER] }] });
+      } else throw e;
+    }
+    onStatus && onStatus("Wallet connected: " + accounts[0]);
+    return accounts[0];
+  }
+
+  // Build addTransaction calldata exactly as the official SDK does:
+  // fee-aware params tuple, 5 validators, 3 rotations, userValue 0.
+  async function write(contract, method, args, account, onStatus) {
+    const fc = await rpc("sim_getFeeConfig", []);
+    const dist = { ...fc.defaultFees.distribution };
+    // 3x execution budget: LLM/web calls revert on the default budget.
+    dist.executionBudgetPerRound = String(BigInt(dist.executionBudgetPerRound) * 3n);
+    dist.leaderTimeunitsAllocation = String(Math.min(600, Number(dist.leaderTimeunitsAllocation) * 3));
+    dist.validatorTimeunitsAllocation = String(Math.min(600, Number(dist.validatorTimeunitsAllocation) * 3));
+    const feeValue = BigInt(dist.executionBudgetPerRound)
+      + BigInt(dist.leaderTimeunitsAllocation)
+      + 5n * BigInt(dist.validatorTimeunitsAllocation) + 100000n;
+
+    const txData = rlp([methodCalldata(method, args), new Uint8Array([0])]);
+    const rotations = dist.rotations.map(BigInt);
+    const feesTuple = concat(
+      word(dist.leaderTimeunitsAllocation), word(dist.validatorTimeunitsAllocation),
+      word(dist.appealRounds), word(dist.executionBudgetPerRound),
+      word(dist.executionConsumed), word(dist.totalMessageFees),
+      word(320), word(dist.maxPriceGenPerTimeUnit),
+      word(dist.storageFeeMaxGasPrice), word(dist.receiptFeeMaxGasPrice),
+      word(rotations.length), ...rotations.map(word));
+    const headLen = 320, feesOffset = headLen;
+    const calldataOffset = feesOffset + feesTuple.length;
+    const allocOffset = calldataOffset + bytesTail(txData).length;
+    const validUntil = Math.floor(Date.now() / 1000) + 3600;
+    const params = concat(
+      addrWord(account), addrWord(contract), word(5), word(3),
+      word(validUntil), word(0), word(0),
+      word(feesOffset), word(calldataOffset), word(allocOffset),
+      feesTuple, bytesTail(txData), word(0));
+    const data = "0x" + ADD_TX_SELECTOR + hex(concat(word(32), params));
+
+    onStatus && onStatus("Confirm the transaction in your wallet (test GEN fee deposit only, no asset transfer)…");
+    const txHash = await window.ethereum.request({ method: "eth_sendTransaction",
+      params: [{ from: account, to: CONSENSUS, value: "0x" + feeValue.toString(16), data }] });
+    onStatus && onStatus("Submitted " + txHash + " — waiting for validator consensus…");
+    return txHash;
+  }
+
+  async function waitTx(txHash, onStatus, timeoutMs = 600000) {
+    const start = Date.now(); let last = null;
+    while (Date.now() - start < timeoutMs) {
+      const tx = await rpc("eth_getTransactionByHash", [txHash]).catch(() => null);
+      if (tx && tx.status !== last) { last = tx.status;
+        onStatus && onStatus("Transaction " + last +
+          (tx.txExecutionResultName ? " / " + tx.txExecutionResultName : "")); }
+      if (tx && ["ACCEPTED", "FINALIZED"].includes(tx.status)) return tx;
+      if (tx && ["UNDETERMINED", "CANCELED", "CANCELLED"].includes(tx.status))
+        throw new Error("Transaction ended as " + tx.status);
+      await new Promise(r => setTimeout(r, 8000));
+    }
+    throw new Error("Timed out waiting for consensus; check the explorer link.");
+  }
+
+  return { RPC, CHAIN_ID, EXPLORER, rpc, read, connectWallet, write, waitTx,
+           encodeCalldata, decodeCalldata, methodCalldata };
+})();
+if (typeof module !== "undefined") module.exports = GL;
+
+const $ = id => document.getElementById(id);
+let account = null;
+const status = m => { $("status").textContent = m; };
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const parse = v => typeof v === "string" ? JSON.parse(v) : v;
+$("connect").onclick = async () => { try {
+  account = await GL.connectWallet(status);
+  $("account").textContent = account;
+} catch (e) { status("Error: " + e.message); } };
+async function submit(method, args) {
+  if (!account) account = await GL.connectWallet(status);
+  $("account").textContent = account;
+  const tx = await GL.write(CONTRACT, method, args, account, status);
+  status("Submitted " + tx + "\nExplorer: " + GL.EXPLORER + "/tx/" + tx);
+  await GL.waitTx(tx, m => status(m + "\nTx: " + tx));
+  status("ACCEPTED. Tx: " + tx + "\nRefreshing…");
+  await load();
+}
+function bind(id, fn) { $(id).onclick = async e => { e.target.disabled = true;
+  try { await fn(); } catch (err) { status("Error: " + err.message); }
+  e.target.disabled = false; }; }
+
+$("addr").textContent = CONTRACT;
+$("explorer").href = GL.EXPLORER + "/address/" + CONTRACT;
+
+const badge = v => `<span class="chip ${v==="OVERTURN"?"ok":v==="UPHOLD"?"bad":"warn"}">${esc(v)}</span>`;
+async function load() {
+  const c = parse(await GL.read(CONTRACT, "count"));
+  $("stats").innerHTML = [["Communities",c.communities],["Appeals",c.appeals],
+    ["Upheld",c.upheld],["Overturned",c.overturned],["Unclear",c.unclear],
+    ["Finalized",c.finalized]]
+    .map(([k,v]) => `<div><b>${v}</b>${k}</div>`).join("");
+  const a = parse(await GL.read(CONTRACT, "get_appeal", ["1"]));
+  if (a.error) { $("history").textContent = "No appeals yet."; return; }
+  const prec = parse(await GL.read(CONTRACT, "list_precedents", ["1", 0, 50]));
+  const rows = prec.precedents.length ? prec.precedents : [a];
+  $("history").innerHTML = rows.map(r => `<div class="record">
+    ${badge(r.ruling)} <b>Appeal #${esc(r.id)}</b> · ${esc(r.status)}
+    ${r.challenged ? "· challenged" : ""}
+    <p class="muted">Cited rule: ${esc(r.cited_rule || "")}</p>
+    <p>${esc(r.reason || "")}</p>
+    <p class="muted">Post: <a href="${esc(r.post_url)}">${esc(r.post_url)}</a>
+    · moderator: ${esc(r.moderator_reason || "")}</p></div>`).join("");
+}
+bind("register", () => submit("register_community",
+  [$("cname").value, $("crules").value]));
+bind("appeal", () => submit("file_appeal",
+  [$("acid").value, $("aurl").value, $("areason").value, $("astatement").value]));
+bind("challenge", () => submit("challenge_ruling", [$("faid").value, $("furl").value]));
+bind("finalize", () => submit("finalize_appeal", [$("faid").value]));
+
+$("refresh").onclick = load;
+load().catch(e => { $("history").textContent = "Read failed: " + e.message; });
+</script></body></html>
